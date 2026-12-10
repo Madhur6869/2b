@@ -52,6 +52,23 @@ diarize:
   # old behaviour if MPS results ever look wrong.
   device: auto
 
+voiceprints:
+  # Local speaker recognition using embeddings already produced by pyannote.
+  # Enrolled voices live in voiceprints.json (gitignored); per-recording speaker
+  # centroids are saved in embeddings/ (gitignored) so you can enroll or re-match
+  # speakers even after the WAV is pruned.
+  enabled: true
+  match_threshold: 0.65   # minimum cosine similarity to auto-assign a name
+  margin: 0.08            # minimum gap over runner-up to avoid ambiguous matches
+  min_seconds: 15.0       # skip auto-naming clusters with too little speech
+
+menubar:
+  # Trigger distillation right after ingest finishes (still runs in a child process).
+  auto_distill: true
+  # Global hotkey to toggle recording (best-effort; requires macOS Accessibility permission).
+  hotkey: "cmd+shift+r"
+  recent_count: 8
+
 gmail:
   # Multi-account ingestion via IMAP + app passwords. Each account has its own
   # secret file and Gmail-search query (matched via IMAP X-GM-RAW). `distill: true`
@@ -83,6 +100,9 @@ distill:
   # auto-detect the CLI on PATH; set an absolute path if launchd can't find it.
   claude_bin: ""
   poll_seconds: 900    # how often the launchd job scans for new transcripts
+  # Automatically replace SPEAKER_xx labels when distillation identifies a speaker
+  # with high confidence from context + people.yaml.
+  auto_relabel_speakers: true
 
 audio_retention:
   # Audio is the biggest thing we store (~100 MB/hour) and is never backed up.

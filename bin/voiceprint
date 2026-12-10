@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Manage voiceprints: the enrolled voices that put real names on SPEAKER_xx.
+
+Every diarized recording saves one voice embedding per speaker. Enroll a speaker from
+a recording once, and later recordings name that person automatically at ingest.
+
+Usage:
+  bin/voiceprint list                                   # enrolled voices and sample counts
+  bin/voiceprint enroll <conv_id> <SPEAKER_xx> <Name>   # enroll that speaker, relabel the conversation
+  bin/voiceprint enroll <conv_id> <SPEAKER_xx> <Name> --no-relabel
+  bin/voiceprint apply <conv_id>                        # name its still-anonymous speakers by voice
+  bin/voiceprint apply --all                            # ...in every recording with saved embeddings
+  bin/voiceprint remove <Name>                          # forget an enrolled voice
+
+<conv_id> is a conversation's file name without .md (a path to the file works too).
+Enrolling more recordings of the same person makes their voiceprint more reliable.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from secondbrain import config, voiceprints
+
+
+def _conv_id(arg: str) -> str:
+    path = Path(arg)
+    return path.stem if path.suffix == ".md" else path.name
+
+
+def _md_path(conv_id: str) -> Path:
+    return config.CONVERSATIONS_DIR / f"{conv_id}.md"
+
+
+def cmd_list(args) -> None:
+    voices = voiceprints.list_voices()
+    if not voices:
+        print("No voiceprints enrolled. Enroll one with: "
+              "bin/voiceprint enroll <conv_id> <SPEAKER_xx> <Name>")
+        return
+    width = max(len(v["name"]) for v in voices)
+    for v in voices:
+        plural = "" if v["samples"] == 1 else "s"
+        print(f"{v['name']:<{width}}  {v['samples']} sample{plural}  ({v['dim']}-dim)")
+
+
+def cmd_enroll(args) -> None:
+    conv_id = _conv_id(args.conv_id)
+    md_path = _md_path(conv_id)
+    # Check before enrolling, so a mistyped id changes nothing.
+    if not args.no_relabel and not md_path.exists():
+        sys.exit(f"error: no conversation {md_path}. Check the id, or pass --no-relabel "
+                 "to enroll the voice without renaming the speaker in a transcript.")
+
+    summary = voiceprints.enroll_from_recording(conv_id, args.speaker, args.name)
+    plural = "" if summary["samples"] == 1 else "s"
+    print(f"enrolled {summary['name']} from {conv_id} {args.speaker} "
+          f"({summary['duration_s']:.0f}s of speech); {summary['samples']} sample{plural} now")
+    if summary["replaced"]:
+        print("  (replaced the sample enrolled from this speaker before)")
+    for other in summary["moved_from"]:
+        print(f"  (this speaker was enrolled as {other} before; removed from that voiceprint)")
+    if summary["duration_s"] < config.VOICEPRINT_MIN_SECONDS:
+        print(f"  WARNING: under {config.VOICEPRINT_MIN_SECONDS:.0f}s of speech makes a noisy "
+              "voiceprint. Enroll a longer recording of this person too, or remove this one.")
+
+    if not args.no_relabel:
+        from secondbrain import speakers
+
+        result = speakers.relabel_conversation(
+            md_path, {args.speaker: summary["name"]}, enroll=False, source_note="manual"
+        )
+        print(f"relabelled {result['replaced']} transcript line(s) in {conv_id}; "
+              f"participants: {', '.join(result['participants'])}")
+
+
+def _apply_one(md_path: Path) -> bool:
+    """Apply voiceprints to one conversation and print what happened. True if it changed."""
+    from secondbrain import speakers
+
+    result = speakers.apply_voiceprints_to_conversation(md_path)
+    if not result["matched"]:
+        print(f"{md_path.stem}: {result['skipped']}")
+        return False
+    named = ", ".join(
+        f"{label} -> {match['name']} ({match['score']:.2f})"
+        for label, match in sorted(result["matched"].items())
+    )
+    print(f"{md_path.stem}: {named}; {result['replaced']} line(s) relabelled")
+    return True
+
+
+def cmd_apply(args) -> None:
+    if bool(args.conv_id) == args.all:
+        sys.exit("error: give one <conv_id>, or --all")
+    if not voiceprints.list_voices():
+        sys.exit("error: no voiceprints enrolled, so there is nothing to match against. "
+                 "Enroll one with: bin/voiceprint enroll <conv_id> <SPEAKER_xx> <Name>")
+
+    if args.conv_id:
+        md_path = _md_path(_conv_id(args.conv_id))
+        if not md_path.exists():
+            sys.exit(f"error: no conversation {md_path}")
+        _apply_one(md_path)
+        return
+
+    # Only recordings with saved embeddings can be matched; newest first.
+    ids = sorted((p.stem for p in config.EMBEDDINGS_DIR.glob("*.json")), reverse=True)
+    changed, failed = 0, []
+    for conv_id in ids:
+        md_path = _md_path(conv_id)
+        if not md_path.exists():
+            print(f"{conv_id}: embeddings saved but the conversation file is gone; skipped")
+            continue
+        try:
+            changed += _apply_one(md_path)
+        except Exception as exc:
+            # One unreadable conversation shouldn't stop the rest; it is reported below.
+            print(f"{conv_id}: FAILED ({type(exc).__name__}: {exc})")
+            failed.append(conv_id)
+    print(f"relabelled {changed} of {len(ids)} recording(s) with saved embeddings")
+    if failed:
+        sys.exit(f"failed, left as they were: {', '.join(failed)}")
+
+
+def cmd_remove(args) -> None:
+    if not voiceprints.remove_voice(args.name):
+        enrolled = ", ".join(v["name"] for v in voiceprints.list_voices()) or "none"
+        sys.exit(f"error: no voiceprint named {args.name!r}. Enrolled: {enrolled}")
+    print(f"removed {args.name}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Manage enrolled voiceprints and name speakers by voice.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("list", help="show enrolled voices and their sample counts").set_defaults(func=cmd_list)
+
+    p = sub.add_parser("enroll", help="enroll a speaker of a recording under a name")
+    p.add_argument("conv_id", help="conversation id (file name without .md)")
+    p.add_argument("speaker", help="speaker label in that recording, e.g. SPEAKER_00")
+    p.add_argument("name", help="the person's name")
+    p.add_argument("--no-relabel", action="store_true",
+                   help="enroll only; leave the conversation's transcript as it is")
+    p.set_defaults(func=cmd_enroll)
+
+    p = sub.add_parser("apply", help="name still-anonymous speakers that match an enrolled voice")
+    p.add_argument("conv_id", nargs="?", help="conversation id (file name without .md)")
+    p.add_argument("--all", action="store_true", help="every recording with saved embeddings")
+    p.set_defaults(func=cmd_apply)
+
+    p = sub.add_parser("remove", help="forget an enrolled voice")
+    p.add_argument("name", help="the enrolled name")
+    p.set_defaults(func=cmd_remove)
+
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        # These carry a message written for the person at the terminal (no saved
+        # embeddings, unknown speaker, mismatched model). KeyError's str() adds quotes.
+        sys.exit(f"error: {exc.args[0] if exc.args else exc}")
+
+
+if __name__ == "__main__":
+    main()

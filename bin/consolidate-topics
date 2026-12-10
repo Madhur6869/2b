@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Audit and tidy the living topic notes in topics/.
+
+Usage:
+  bin/consolidate-topics --audit                  # sizes, synthesis status, merge candidates (read-only)
+  bin/consolidate-topics --sync-frontmatter       # copy topic backlinks into conversation frontmatter
+  bin/consolidate-topics --merge OLD TARGET       # fold topic OLD into TARGET and delete OLD
+  bin/consolidate-topics --synthesize SLUG        # write/refresh one note's current-state synthesis
+  bin/consolidate-topics --synthesize-large [--min-entries 5] [--force]
+                                                  # synthesize every large note that lacks a fresh one
+"""
+import sys
+import argparse
+import textwrap
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from secondbrain import topics
+
+
+def _wrapped(items: list[str]) -> str:
+    return textwrap.fill(", ".join(items), width=100, initial_indent="  ", subsequent_indent="  ",
+                         break_on_hyphens=False)
+
+
+def print_audit() -> None:
+    report = topics.audit_topics()
+    large = report["large"]
+    pending = [n for n in large if not n["synthesized"] or n["stale"]]
+    print(
+        f"{report['total']} topic notes: {len(report['singletons'])} with at most one entry, "
+        f"{len(large)} large (>= {topics.LARGE_MIN_ENTRIES} entries), "
+        f"{report['synthesized']} synthesized"
+    )
+
+    print(f"\nLarge notes needing synthesis (entries): {len(pending)} of {len(large)}")
+    if pending:
+        print(_wrapped([
+            f"{n['slug']} ({n['entries']}{', stale' if n['stale'] else ''})" for n in pending
+        ]))
+        print("  -> bin/consolidate-topics --synthesize-large")
+
+    pairs = report["similar_pairs"]
+    print(f"\nSimilar slugs (merge candidates): {len(pairs)}")
+    for pair in pairs:
+        print(f"  {pair['similarity']:.2f}  {pair['a']}  ~  {pair['b']}")
+    if pairs:
+        print("  -> bin/consolidate-topics --merge OLD TARGET")
+
+    print(f"\nNotes with at most one entry: {len(report['singletons'])}")
+    if report["singletons"]:
+        print(_wrapped(report["singletons"]))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    action = ap.add_mutually_exclusive_group(required=True)
+    action.add_argument("--audit", action="store_true", help="report on topics/ (read-only)")
+    action.add_argument("--sync-frontmatter", action="store_true",
+                        help="add each conversation's backlinked topic slugs to its frontmatter")
+    action.add_argument("--merge", nargs=2, metavar=("OLD", "TARGET"),
+                        help="fold topic OLD into TARGET and delete OLD")
+    action.add_argument("--synthesize", metavar="SLUG",
+                        help="write/refresh one note's current-state synthesis")
+    action.add_argument("--synthesize-large", action="store_true",
+                        help="synthesize every large note whose synthesis is missing or stale")
+    ap.add_argument("--min-entries", type=int, default=topics.LARGE_MIN_ENTRIES,
+                    help="with --synthesize-large: smallest note to synthesize (default: %(default)s)")
+    ap.add_argument("--force", action="store_true",
+                    help="with --synthesize-large: redo notes whose synthesis is still fresh")
+    args = ap.parse_args()
+
+    try:
+        if args.audit:
+            print_audit()
+        elif args.sync_frontmatter:
+            result = topics.sync_frontmatter_topics()
+            print(f"updated {result['conversations_updated']} conversation(s) "
+                  f"from {result['total_links']} topic backlink(s)")
+            if result["conversations_updated"]:
+                print("run bin/reindex so search picks up the new topics")
+        elif args.merge:
+            result = topics.merge_topics(*args.merge)
+            print(f"merged {args.merge[0]} into {result['target']}: "
+                  f"moved {result['moved_entries']} entry(ies), "
+                  f"folded {result['folded_entries']} into an existing entry, "
+                  f"updated {result['conversations_updated']} conversation(s)")
+        elif args.synthesize:
+            print(f"synthesized {topics.synthesize_topic(args.synthesize)}")
+        else:
+            done = topics.synthesize_large_topics(min_entries=args.min_entries, force=args.force)
+            print(f"synthesized {len(done)} topic note(s)" + (f": {', '.join(done)}" if done else ""))
+    except ValueError as exc:  # a slug that isn't a topic note, or a note we can't work on
+        sys.exit(f"consolidate-topics: {exc}")
+
+
+if __name__ == "__main__":
+    main()

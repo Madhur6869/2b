@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""CLI: semantic search over the Second Brain conversation index."""
-import sys
+"""CLI: hybrid (semantic + keyword) search over the Second Brain index."""
 import argparse
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -11,7 +11,7 @@ from secondbrain import config, index, search
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Semantic search over captured conversations."
+        description="Search captured conversations, thoughts, and topic notes."
     )
     parser.add_argument("query", nargs="+", help="search query")
     parser.add_argument(
@@ -21,10 +21,35 @@ def main() -> None:
         default=config.MCP_DEFAULT_K,
         help="number of results to return",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("hybrid", "vector", "fts"),
+        default="hybrid",
+        help="search mode (default: hybrid)",
+    )
+    parser.add_argument(
+        "--kind",
+        choices=("all", "conversation", "thought", "topic"),
+        default="all",
+        help="restrict to one content kind",
+    )
+    parser.add_argument("--since", default=None, help="earliest date (YYYY-MM-DD)")
+    parser.add_argument("--until", default=None, help="latest date (YYYY-MM-DD)")
+    parser.add_argument("--participant", default=None, help="filter by participant name")
+    parser.add_argument("--topic", default=None, help="filter by topic slug")
     args = parser.parse_args()
 
     query = " ".join(args.query)
-    results = index.search(query, k=args.k)
+    results = index.search(
+        query,
+        k=args.k,
+        mode=args.mode,
+        kind=None if args.kind == "all" else args.kind,
+        since=args.since,
+        until=args.until,
+        participant=args.participant,
+        topic=args.topic,
+    )
     print(search.format_results(results))
 
 

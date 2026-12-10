@@ -8,21 +8,27 @@
 *.key
 *.token
 
-# ── Private roster (real names) — commit people.example.yaml instead ────
+# ── Private roster & domain glossary — commit *.example.yaml instead ───
 people.yaml
+glossary.yaml
+voiceprints.json
+.voiceprints.json.*.tmp
 
 # ── Private data — recordings, transcripts, distilled notes, embeddings ─
 audio/
 conversations/
 topics/
 index/
+embeddings/
 archive/
 
 # ── Local environment & generated logs ─────────────────────────────────
 .venv/
 *.log
 .ingest.lock
+.distill.lock
 .*_alerted
+.pytest_cache/
 
 # ── Built helper (audiotap/build.sh) ────────────────────────────────────
 audiotap/audiotap

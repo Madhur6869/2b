@@ -18,6 +18,9 @@ for _bin in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
 ROOT = Path(__file__).resolve().parent.parent  # ~/second-brain
 CONFIG_PATH = ROOT / "config.yaml"
 PEOPLE_PATH = ROOT / "people.yaml"
+GLOSSARY_PATH = ROOT / "glossary.yaml"
+VOICEPRINTS_PATH = ROOT / "voiceprints.json"
+EMBEDDINGS_DIR = ROOT / "embeddings"
 
 
 def _load_yaml(path: Path) -> dict:
@@ -89,12 +92,28 @@ AUDIO_TTL_DAYS = int(_audio_ret.get("ttl_days", 30))
 AUDIO_TTL_REQUIRE_DIARIZED = bool(_audio_ret.get("require_diarized", True))
 
 # --- distill ---
-_CLAUDE_BIN_CFG = _cfg.get("distill", {}).get("claude_bin", "") or ""
-DISTILL_POLL_SECONDS = int(_cfg.get("distill", {}).get("poll_seconds", 900))
+_distill = _cfg.get("distill", {})
+_CLAUDE_BIN_CFG = _distill.get("claude_bin", "") or ""
+DISTILL_POLL_SECONDS = int(_distill.get("poll_seconds", 900))
+DISTILL_AUTO_RELABEL = bool(_distill.get("auto_relabel_speakers", True))
+
+# --- voiceprints ---
+_vp = _cfg.get("voiceprints", {})
+VOICEPRINTS_ENABLED = bool(_vp.get("enabled", True))
+VOICEPRINT_MATCH_THRESHOLD = float(_vp.get("match_threshold", 0.65))
+VOICEPRINT_MARGIN = float(_vp.get("margin", 0.08))
+VOICEPRINT_MIN_SECONDS = float(_vp.get("min_seconds", 15.0))
+
+# --- menubar ---
+_mb = _cfg.get("menubar", {})
+MENUBAR_AUTO_DISTILL = bool(_mb.get("auto_distill", True))
+MENUBAR_HOTKEY = str(_mb.get("hotkey", "cmd+shift+r") or "").strip().lower()
+MENUBAR_RECENT_COUNT = int(_mb.get("recent_count", 8))
 
 # Topic notes (living, accumulated knowledge) live here.
 TOPICS_DIR = ROOT / "topics"
 TOPICS_DIR.mkdir(parents=True, exist_ok=True)
+EMBEDDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
 # LanceDB table name for conversation chunks
 LANCE_TABLE = "chunks"
@@ -160,4 +179,15 @@ def load_people() -> list[dict]:
     if not PEOPLE_PATH.exists():
         return []
     data = _load_yaml(PEOPLE_PATH)
+    return data or []
+
+
+def load_glossary() -> list[dict]:
+    """Return optional domain glossary entries from glossary.yaml (gitignored).
+
+    Each entry is a dict with `term` and optional `mishearings` (list[str]) / `note`.
+    """
+    if not GLOSSARY_PATH.exists():
+        return []
+    data = _load_yaml(GLOSSARY_PATH)
     return data or []

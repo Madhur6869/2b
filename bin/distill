@@ -22,9 +22,15 @@ def main() -> None:
     ap.add_argument("--file", type=Path, help="distill a single conversation .md")
     args = ap.parse_args()
 
+    # A mistyped path is the caller's slip, not a failing job: no alert, no traceback.
+    if args.file and not args.file.is_file():
+        ap.error(f"no such conversation file: {args.file}")
+
     try:
         if args.file:
-            distill_file(args.file)
+            result = distill_file(args.file)
+            # One line, last on stdout: the menubar shows a tool's final line as its result.
+            print(f"distilled: {result['title']} ({len(result['topics'])} topic note(s))")
         else:
             n = distill_all(force=args.all)
             print(f"distilled {n} conversation(s)")

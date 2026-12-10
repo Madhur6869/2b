@@ -26,6 +26,52 @@ def _one_at_a_time():
         yield
 
 
+def _match_voiceprints(turns: list[dict], embeddings: dict[str, list[float]]) -> dict[str, str]:
+    """{SPEAKER_xx: name} for the speaker clusters whose voice is an enrolled voiceprint.
+
+    Like diarization itself this is an enrichment: a failure here (say a voiceprint
+    store from a different model) must not cost the transcript or its speaker labels,
+    so it warns loudly and names nobody. The embeddings are saved either way, and
+    `bin/voiceprint apply` can name the speakers later.
+    """
+    if not embeddings or not config.VOICEPRINTS_ENABLED:
+        return {}
+    from secondbrain import voiceprints
+
+    try:
+        matches = voiceprints.match_speakers(voiceprints.speaker_durations(turns), embeddings)
+    except Exception as exc:
+        print(
+            f"[voiceprints] WARNING: matching failed ({type(exc).__name__}: {exc}). "
+            f"Keeping the SPEAKER_xx labels; `bin/voiceprint apply <conv_id>` retries."
+        )
+        return {}
+    for label, match in sorted(matches.items()):
+        print(
+            f"[voiceprints] matched {label} -> {match['name']} "
+            f"(score {match['score']:.2f}, {match['duration_s']:.0f}s of speech)"
+        )
+    return {label: match["name"] for label, match in matches.items()}
+
+
+def _name_speakers(labeled: list[dict], names: dict[str, str]) -> list[dict]:
+    """The labelled segments with each matched SPEAKER_xx replaced by its real name."""
+    return [{**seg, "speaker": names.get(seg["speaker"], seg["speaker"])} for seg in labeled]
+
+
+def _store_embeddings(conv_id: str, turns: list[dict], embeddings: dict[str, list[float]]) -> None:
+    """Keep this diarization's speaker embeddings beside the conversation, so a voice can
+    be enrolled from it later. With none to keep, drop any left by an earlier
+    diarization of the same conversation: its cluster labels no longer mean anything."""
+    from secondbrain import voiceprints
+
+    if embeddings:
+        path = voiceprints.save_recording_embeddings(conv_id, turns, embeddings)
+        print(f"[voiceprints] saved {len(embeddings)} speaker embedding(s) to {path}")
+    elif voiceprints.delete_recording_embeddings(conv_id):
+        print(f"[voiceprints] removed stale speaker embeddings for {conv_id}")
+
+
 @_one_at_a_time()
 def ingest(
     audio_path: Path,
@@ -46,21 +92,36 @@ def ingest(
     # etc.) we must NOT lose the transcript — save it plain and warn loudly. This is a
     # deliberate, visible fallback, not silent swallowing.
     diarized_ok = False
+    turns: list[dict] = []
+    embeddings: dict[str, list[float]] = {}
+    speaker_names: dict[str, str] = {}
     if config.DIARIZE_ENABLED:
         from secondbrain import diarize
 
         try:
             n_spk = len([p for p in participants if p]) or None
-            turns = diarize.diarize(audio_path, num_speakers=n_spk)
+            turns, embeddings = diarize.diarize_with_embeddings(audio_path, num_speakers=n_spk)
             labeled = diarize.label_segments(transcript["segments"], turns)
+            # Voices we already know get their real name now, before the transcript
+            # text is rendered; the rest stay SPEAKER_xx for the distiller to resolve.
+            speaker_names = _match_voiceprints(turns, embeddings)
+            labeled = _name_speakers(labeled, speaker_names)
             transcript["segments"] = labeled
             transcript["text"] = diarize.format_labeled_text(labeled)
             diarized_ok = True
         except Exception as exc:
+            # The transcript below is the un-labelled one, so nothing in it carries
+            # these turns' labels or names.
+            turns, embeddings, speaker_names = [], {}, {}
             print(
                 f"[ingest] WARNING: diarization failed ({type(exc).__name__}: {exc}). "
                 f"Saving the transcript WITHOUT speaker labels."
             )
+
+    if speaker_names:
+        from secondbrain.speakers import merge_participants
+
+        participants = merge_participants(participants, speaker_names.values())
 
     print("[ingest] writing conversation markdown...")
     md_path = store.write_conversation(
@@ -70,7 +131,10 @@ def ingest(
         transcript=transcript,
         started_at=started_at,
         diarized=diarized_ok,
+        speakers=speaker_names,
     )
+    # Keyed by the conversation's file stem, which only exists once the file is written.
+    _store_embeddings(md_path.stem, turns, embeddings)
 
     # Import lazily and AFTER the md is safely on disk, so a missing indexing
     # dependency can't cost us the transcription. Errors still propagate.
@@ -110,20 +174,34 @@ def reingest_existing(md_path: Path) -> Path:
     print(f"[reingest] {md_path.name}: re-transcribing {audio.name}...")
     transcript = transcribe.transcribe(audio)
     diarized_ok = False
+    turns: list[dict] = []
+    embeddings: dict[str, list[float]] = {}
+    speaker_names: dict[str, str] = {}
     if config.DIARIZE_ENABLED:
         from secondbrain import diarize
 
         n_spk = len(fm.get("participants") or []) or None
-        turns = diarize.diarize(audio, num_speakers=n_spk)
+        turns, embeddings = diarize.diarize_with_embeddings(audio, num_speakers=n_spk)
         labeled = diarize.label_segments(transcript["segments"], turns)
+        speaker_names = _match_voiceprints(turns, embeddings)
+        labeled = _name_speakers(labeled, speaker_names)
         transcript["text"] = diarize.format_labeled_text(labeled)
         diarized_ok = True
 
     # Rewrite the file as frontmatter + fresh raw transcript, un-distilled.
     fm.pop("distilled", None)
     fm["diarized"] = diarized_ok
+    # A new diarization numbers its clusters afresh, so an earlier `speakers` map would
+    # now name the wrong people. Only what this run matched by voice still holds.
+    fm.pop("speakers", None)
+    if speaker_names:
+        from secondbrain.speakers import merge_participants
+
+        fm["speakers"] = dict(speaker_names)
+        fm["participants"] = merge_participants(fm.get("participants") or [], speaker_names.values())
     fm_yaml = yaml.safe_dump(fm, sort_keys=False, default_flow_style=None, allow_unicode=True)
     md_path.write_text(f"---\n{fm_yaml}---\n{transcript['text']}\n", encoding="utf-8")
+    _store_embeddings(md_path.stem, turns, embeddings)
 
     from secondbrain.index import index_file
     index_file(md_path)

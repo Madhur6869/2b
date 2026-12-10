@@ -1,0 +1,10 @@
+# Optional domain glossary — copy to glossary.yaml (gitignored) to help distillation
+# silently fix recurring speech-to-text mishearings of project terms, acronyms, and hardware.
+#
+# - term: Canonical Spelling
+#   mishearings: ["common stt mistake", "another mistake"]
+#   note: Optional short context so distillation recognizes it
+
+- term: ExampleMotor
+  mishearings: ["example mortar", "ex-motor"]
+  note: brushless motor controller

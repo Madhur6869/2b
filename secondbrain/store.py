@@ -31,6 +31,7 @@ def write_conversation(
     transcript: dict,
     started_at: datetime,
     diarized: bool = False,
+    speakers: dict[str, str] | None = None,
 ) -> Path:
     """Write a conversation .md file and return its Path.
 
@@ -39,6 +40,9 @@ def write_conversation(
     unlabelled transcript is indistinguishable from a labelled one that happened to
     have few turns, and audio retention (secondbrain/prune.py) depends on knowing
     the difference.
+
+    `speakers` maps diarization clusters to the names already resolved for them
+    ({"SPEAKER_00": "Alex"}); it is recorded in the frontmatter when non-empty.
     """
     if audio_path is not None:
         audio_rel = str(Path(audio_path).resolve().relative_to(config.ROOT))
@@ -55,6 +59,8 @@ def write_conversation(
         "title": title,
         "diarized": bool(diarized),
     }
+    if speakers:
+        frontmatter["speakers"] = dict(speakers)
 
     md_path = (
         config.CONVERSATIONS_DIR

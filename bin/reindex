@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Drop the search index and rebuild it from every conversation. Prints the chunk count."""
+"""Drop the hybrid search index (vectors + BM25 full-text) and rebuild it from every
+conversation, thought, and topic note. Prints the chunk count."""
 import sys
 from pathlib import Path
 

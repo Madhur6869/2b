@@ -7,9 +7,15 @@ maps the anonymous SPEAKER_xx labels to real participant names from context.
 Fail-hard: if enabled and the model/token is missing, we raise rather than silently
 producing an unattributed transcript.
 """
+import warnings
 from pathlib import Path
 
 from secondbrain import config
+
+# pyannote.audio.core.io prints a 13 KB UserWarning at import when torchcodec can't load
+# its FFmpeg libraries. We never use that decoder (see _load_waveform), so the warning is
+# pure noise in every ingest log. Must be registered before pyannote.audio is imported.
+warnings.filterwarnings("ignore", category=UserWarning, module=r"pyannote\.audio\.core\.io")
 
 _PIPELINE = None
 _PIPELINE_DEVICE = "cpu"  # device the loaded pipeline actually sits on
@@ -82,11 +88,53 @@ def _load_waveform(audio_path: Path) -> dict:
     return {"waveform": torch.from_numpy(samples.T), "sample_rate": rate}  # (channel, time)
 
 
+def _speaker_embeddings(output, annotation) -> dict[str, list[float]]:
+    """One L2-normalized voice embedding per speaker label, from a pyannote 4.x result.
+
+    `speaker_embeddings` has one row per label, in `annotation.labels()` order. pyannote
+    zero-pads the rows of speakers it has no centroid for; those and any non-finite row
+    are left out, so every vector returned is usable for cosine matching. Empty when the
+    pipeline gives no embeddings (pyannote 3.x, or oracle clustering).
+    """
+    matrix = getattr(output, "speaker_embeddings", None)
+    if matrix is None:
+        return {}
+    import numpy as np
+
+    matrix = np.asarray(matrix, dtype=np.float64)
+    labels = list(annotation.labels())
+    if matrix.ndim != 2 or matrix.shape[0] != len(labels):
+        # Rows can't be attributed to speakers. The turns are still good, and losing
+        # them over an optional extra would cost the whole transcript its labels.
+        print(f"[diarize] WARNING: speaker_embeddings shape {matrix.shape} does not match "
+              f"{len(labels)} speaker label(s); saving no voice embeddings.")
+        return {}
+    embeddings = {}
+    for label, row in zip(labels, matrix):
+        norm = float(np.linalg.norm(row))
+        if not np.all(np.isfinite(row)) or not np.isfinite(norm) or norm == 0.0:
+            continue
+        embeddings[str(label)] = (row / norm).tolist()
+    return embeddings
+
+
 def diarize(audio_path: Path, num_speakers: int | None = None) -> list[dict]:
     """Return speaker turns: [{'start': float, 'end': float, 'speaker': str}, ...].
 
     Pass num_speakers (e.g. the known participant count) to guide clustering — on
     far-field mono audio the pipeline otherwise under-counts similar voices.
+    """
+    return diarize_with_embeddings(audio_path, num_speakers=num_speakers)[0]
+
+
+def diarize_with_embeddings(
+    audio_path: Path, num_speakers: int | None = None
+) -> tuple[list[dict], dict[str, list[float]]]:
+    """Speaker turns plus one voice embedding per speaker: (turns, {label: vector}).
+
+    Turns are as in `diarize()`. The embeddings are what voiceprint matching compares
+    against enrolled voices (secondbrain/voiceprints.py); the dict is empty when the
+    pipeline produces none.
     """
     global _PIPELINE_DEVICE
     pipeline = _get_pipeline()
@@ -101,7 +149,7 @@ def diarize(audio_path: Path, num_speakers: int | None = None) -> list[dict]:
         return pipe(audio)
 
     try:
-        annotation = _run(pipeline)
+        output = _run(pipeline)
     except Exception as exc:
         # Metal doesn't implement every op pyannote uses. Losing speaker labels
         # outright is worse than a slow run, so retry on CPU — loudly, and pin the
@@ -114,11 +162,10 @@ def diarize(audio_path: Path, num_speakers: int | None = None) -> list[dict]:
               f"({type(exc).__name__}: {exc}). Retrying on cpu.")
         pipeline.to(torch.device("cpu"))
         _PIPELINE_DEVICE = "cpu"
-        annotation = _run(pipeline)
+        output = _run(pipeline)
     # pyannote 4.x wraps the result in a DiarizeOutput; unwrap to the Annotation
     # (which exposes itertracks). 3.x already returns the Annotation directly.
-    if hasattr(annotation, "speaker_diarization"):
-        annotation = annotation.speaker_diarization
+    annotation = getattr(output, "speaker_diarization", output)
     turns = [
         {"start": float(turn.start), "end": float(turn.end), "speaker": speaker}
         for turn, _, speaker in annotation.itertracks(yield_label=True)
@@ -127,9 +174,11 @@ def diarize(audio_path: Path, num_speakers: int | None = None) -> list[dict]:
     # audio eligible for deletion (prune.py) with nothing recovered.
     if not turns:
         raise RuntimeError(f"pyannote found no speech turns in {Path(audio_path).name}")
+    embeddings = _speaker_embeddings(output, annotation)
     n_speakers = len({t["speaker"] for t in turns})
-    print(f"[diarize] done: {len(turns)} turns, {n_speakers} speaker(s)")
-    return turns
+    print(f"[diarize] done: {len(turns)} turns, {n_speakers} speaker(s), "
+          f"{len(embeddings)} voice embedding(s)")
+    return turns, embeddings
 
 
 def _overlap(a_start, a_end, b_start, b_end) -> float:
