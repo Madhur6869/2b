@@ -170,6 +170,11 @@ def _accessibility_trusted() -> bool:
 class SecondBrainApp(rumps.App):
     def __init__(self):
         super().__init__(IDLE_TITLE, quit_button="Quit")
+        # Menu-bar-only app. Left as a regular (Dock) app, macOS 27 opens its menu on the
+        # desktop behind another app's full-screen window, so a click seems to do nothing.
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(
+            AppKit.NSApplicationActivationPolicyAccessory
+        )
 
         self.recorder: Recorder | None = None
         self.started_at = None
